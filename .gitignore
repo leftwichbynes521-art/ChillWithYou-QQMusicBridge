@@ -1,0 +1,20 @@
+# 本地工具链 / 构建产物
+_tools/
+_ref/
+_decomp/
+build/
+release/
+*.dll
+*.pdb
+
+# 运行时配置（含登录 Cookie，绝对不能提交）
+qqmusic_cookie.txt
+qqmusic_ui.json
+BepInEx/
+*.log
+
+# 个人文件与临时文件
+HANDOFF_*.md
+demo.png
+_verify*
+.vs/
