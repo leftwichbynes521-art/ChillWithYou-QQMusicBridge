@@ -37,7 +37,7 @@ namespace QqMusicBridge
         public string FilePath;
     }
 
-    [BepInPlugin("qqmusic.bridge", "QQ Music Bridge", "1.0.0")]
+    [BepInPlugin("qqmusic.bridge", "QQ Music Bridge", "1.1.0")]
     public class Plugin : BaseUnityPlugin
     {
         internal const AudioTag DailyTag = (AudioTag)32;
@@ -56,6 +56,7 @@ namespace QqMusicBridge
         internal static string BaseUrl;
         internal static string CookiePath;
         internal static string UiStatePath;
+        internal static string LayoutPath;
         internal static int Port = 19373;
         internal static Task FetchTask;
         internal static bool IsRefreshing;
@@ -76,6 +77,8 @@ namespace QqMusicBridge
             BaseUrl = "http://127.0.0.1:" + Port + "/qq/";
             CookiePath = Path.Combine(Paths.ConfigPath, "qqmusic_cookie.txt");
             UiStatePath = Path.Combine(Paths.ConfigPath, "qqmusic_ui.json");
+            LayoutPath = Path.Combine(Paths.ConfigPath, "qqmusic_layout.json");
+            LayoutStore.Load(LayoutPath);
             QqApi.Init(CookiePath);
             FetchTask = Task.Run(delegate { FetchAll(); });
             HarmonyLib.Harmony harmony = new HarmonyLib.Harmony("qqmusic.bridge");
@@ -92,7 +95,8 @@ namespace QqMusicBridge
             harmony.PatchAll(typeof(PatchMusicTagListUISetup));
             harmony.PatchAll(typeof(PatchMusicTagListUISetTitle));
             harmony.PatchAll(typeof(PatchMusicPlayListViewSetup));
-            Log.LogInfo("QQ Music Bridge 1.0.0 ready. port=" + Port + " login=" + QqApi.Ready);
+            harmony.PatchAll(typeof(PatchSettingUIActivate));
+            Log.LogInfo("QQ Music Bridge 1.1.0 ready. port=" + Port + " login=" + QqApi.Ready);
         }
 
         private void FetchAll()
@@ -496,6 +500,204 @@ namespace QqMusicBridge
         }
     }
 
+    internal static class LayoutStore
+    {
+        private static string _path;
+        private static readonly Dictionary<string, Vector2> _positions = new Dictionary<string, Vector2>();
+
+        internal static void Load(string path)
+        {
+            _path = path;
+            _positions.Clear();
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+                JObject obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
+                foreach (JProperty prop in obj.Properties())
+                {
+                    JToken v = prop.Value;
+                    if (v != null && v["x"] != null && v["y"] != null)
+                    {
+                        _positions[prop.Name] = new Vector2((float)v["x"], (float)v["y"]);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        internal static bool TryGet(string key, out Vector2 pos)
+        {
+            return _positions.TryGetValue(key, out pos);
+        }
+
+        internal static void Set(string key, Vector2 pos)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            _positions[key] = pos;
+            Save();
+        }
+
+        internal static void Remove(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            if (_positions.Remove(key)) Save();
+        }
+
+        private static void Save()
+        {
+            if (string.IsNullOrEmpty(_path)) return;
+            try
+            {
+                JObject obj = new JObject();
+                foreach (KeyValuePair<string, Vector2> kv in _positions)
+                {
+                    JObject p = new JObject();
+                    p["x"] = Math.Round(kv.Value.x, 1);
+                    p["y"] = Math.Round(kv.Value.y, 1);
+                    obj[kv.Key] = p;
+                }
+                File.WriteAllText(_path, obj.ToString(Newtonsoft.Json.Formatting.Indented), Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    internal class QqFreeDrag : MonoBehaviour, IPointerDownHandler, IBeginDragHandler, IDragHandler, IEndDragHandler, IPointerClickHandler
+    {
+        internal string LayoutKey;
+        internal RectTransform TargetRt;
+        internal RectTransform CanvasRt;
+        internal Canvas RootCanvas;
+        internal Action<Vector2> OnMoved;
+
+        private bool _dragging;
+        private Vector2 _startMouseLocal;
+        private Vector3 _startTargetLocal;
+        private Vector3 _defaultLocal;
+        private bool _hasDefault;
+
+        internal void CaptureDefaultAndRestore()
+        {
+            if (TargetRt == null || CanvasRt == null) return;
+            if (!_hasDefault)
+            {
+                _defaultLocal = CanvasRt.InverseTransformPoint(TargetRt.position);
+                _hasDefault = true;
+            }
+            Vector2 saved;
+            if (!string.IsNullOrEmpty(LayoutKey) && LayoutStore.TryGet(LayoutKey, out saved))
+            {
+                DetachParentLayoutIfNeeded();
+                Vector3 clamped = ClampToCanvas(new Vector3(saved.x, saved.y, _defaultLocal.z));
+                TargetRt.position = CanvasRt.TransformPoint(clamped);
+                if (OnMoved != null) OnMoved(new Vector2(clamped.x, clamped.y));
+            }
+        }
+
+        private Camera GetEventCam(PointerEventData eventData)
+        {
+            if (RootCanvas == null || RootCanvas.renderMode == RenderMode.ScreenSpaceOverlay) return null;
+            return eventData != null && eventData.pressEventCamera != null ? eventData.pressEventCamera : RootCanvas.worldCamera;
+        }
+
+        private void DetachParentLayoutIfNeeded()
+        {
+            if (TargetRt == null || TargetRt.parent == null) return;
+            LayoutGroup lg = TargetRt.parent.GetComponent<LayoutGroup>();
+            if (lg != null && lg.enabled)
+            {
+                int cnt = TargetRt.parent.childCount;
+                Vector3[] worldPositions = new Vector3[cnt];
+                for (int i = 0; i < cnt; i++)
+                {
+                    worldPositions[i] = TargetRt.parent.GetChild(i).position;
+                }
+                lg.enabled = false;
+                for (int i = 0; i < cnt; i++)
+                {
+                    TargetRt.parent.GetChild(i).position = worldPositions[i];
+                }
+            }
+        }
+
+        private Vector3 ClampToCanvas(Vector3 localPos)
+        {
+            if (CanvasRt == null) return localPos;
+            Rect r = CanvasRt.rect;
+            const float pad = 24f;
+            localPos.x = Mathf.Clamp(localPos.x, r.xMin + pad, r.xMax - pad);
+            localPos.y = Mathf.Clamp(localPos.y, r.yMin + pad, r.yMax - pad);
+            return localPos;
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            _dragging = false;
+        }
+
+        public void OnBeginDrag(PointerEventData eventData)
+        {
+            if (eventData.button != PointerEventData.InputButton.Left) return;
+            if (TargetRt == null || CanvasRt == null) return;
+
+            _dragging = true;
+            eventData.eligibleForClick = false;
+            if (eventData.pointerPress != null)
+            {
+                GameObject prev = eventData.pointerPress;
+                eventData.pointerPress = null;
+                ExecuteEvents.Execute(prev, eventData, ExecuteEvents.pointerUpHandler);
+            }
+
+            DetachParentLayoutIfNeeded();
+            Camera cam = GetEventCam(eventData);
+            RectTransformUtility.ScreenPointToLocalPointInRectangle(CanvasRt, eventData.position, cam, out _startMouseLocal);
+            _startTargetLocal = CanvasRt.InverseTransformPoint(TargetRt.position);
+        }
+
+        public void OnDrag(PointerEventData eventData)
+        {
+            if (!_dragging || TargetRt == null || CanvasRt == null) return;
+            Camera cam = GetEventCam(eventData);
+            Vector2 curMouseLocal;
+            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(CanvasRt, eventData.position, cam, out curMouseLocal)) return;
+
+            Vector3 nextLocal = _startTargetLocal + new Vector3(curMouseLocal.x - _startMouseLocal.x, curMouseLocal.y - _startMouseLocal.y, 0f);
+            nextLocal = ClampToCanvas(nextLocal);
+            TargetRt.position = CanvasRt.TransformPoint(nextLocal);
+            if (OnMoved != null) OnMoved(new Vector2(nextLocal.x, nextLocal.y));
+        }
+
+        public void OnEndDrag(PointerEventData eventData)
+        {
+            if (!_dragging) return;
+            _dragging = false;
+            if (TargetRt == null || CanvasRt == null) return;
+            Vector3 finalLocal = ClampToCanvas(CanvasRt.InverseTransformPoint(TargetRt.position));
+            TargetRt.position = CanvasRt.TransformPoint(finalLocal);
+            if (!string.IsNullOrEmpty(LayoutKey))
+            {
+                LayoutStore.Set(LayoutKey, new Vector2(finalLocal.x, finalLocal.y));
+            }
+            if (OnMoved != null) OnMoved(new Vector2(finalLocal.x, finalLocal.y));
+        }
+
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (eventData.button == PointerEventData.InputButton.Right &&
+                (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)))
+            {
+                if (_hasDefault && TargetRt != null && CanvasRt != null)
+                {
+                    TargetRt.position = CanvasRt.TransformPoint(_defaultLocal);
+                    LayoutStore.Remove(LayoutKey);
+                    if (OnMoved != null) OnMoved(new Vector2(_defaultLocal.x, _defaultLocal.y));
+                    Plugin.Log.LogInfo("[QQ] reset UI position: " + LayoutKey);
+                }
+            }
+        }
+    }
+
     internal class TopPlayerBarKeeper : MonoBehaviour
     {
         internal RectTransform CanvasRt;
@@ -503,12 +705,13 @@ namespace QqMusicBridge
         internal RectTransform OpenBtnRt;
         internal float OpenBtnRelY;
         internal float TopMargin = 64f;
+        internal bool UserCustomPos;
         private float _lastCanvasH = -1f;
         private int _lastScreenH = -1;
 
         internal void ApplyNow()
         {
-            if (CanvasRt == null || MusicBarRt == null) return;
+            if (UserCustomPos || CanvasRt == null || MusicBarRt == null) return;
             float ch = CanvasRt.rect.height;
             if (ch < 100f) return;
             _lastCanvasH = ch;
@@ -529,7 +732,7 @@ namespace QqMusicBridge
 
         private void LateUpdate()
         {
-            if (CanvasRt == null || MusicBarRt == null) return;
+            if (UserCustomPos || CanvasRt == null || MusicBarRt == null) return;
             if (Screen.height != _lastScreenH || Mathf.Abs(CanvasRt.rect.height - _lastCanvasH) > 0.5f)
             {
                 ApplyNow();
@@ -1533,6 +1736,70 @@ namespace QqMusicBridge
             }
         }
 
+        private static void UpdateVolumeSliderDirection(MusicUI musicUi, bool openDownward)
+        {
+            try
+            {
+                FieldInfo volField = AccessTools.Field(typeof(MusicUI), "volumeUI");
+                MusicVolumeUI volUi = volField != null ? (MusicVolumeUI)volField.GetValue(musicUi) : null;
+                if (volUi == null) return;
+                FieldInfo sliderField = AccessTools.Field(typeof(MusicVolumeUI), "slider");
+                FieldInfo padField = AccessTools.Field(typeof(MusicVolumeUI), "sliderPadding");
+                Slider volSlider = sliderField != null ? (Slider)sliderField.GetValue(volUi) : null;
+                RectTransform padRt = padField != null ? (RectTransform)padField.GetValue(volUi) : null;
+                if (volSlider == null) return;
+                RectTransform sRt = volSlider.transform as RectTransform;
+                if (sRt == null) return;
+
+                if (openDownward)
+                {
+                    sRt.anchorMin = new Vector2(0f, 1f);
+                    sRt.anchorMax = new Vector2(0f, 1f);
+                    sRt.pivot = new Vector2(0.5f, 1f);
+                    sRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -58f);
+                    if (padRt != null)
+                    {
+                        float pw = Mathf.Max(padRt.rect.width, 56f);
+                        padRt.anchorMin = new Vector2(0f, 1f);
+                        padRt.anchorMax = new Vector2(0f, 1f);
+                        padRt.pivot = new Vector2(0.5f, 1f);
+                        padRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, 4f);
+                        padRt.sizeDelta = new Vector2(pw, 172f);
+                    }
+                }
+                else
+                {
+                    sRt.anchorMin = new Vector2(0f, 1f);
+                    sRt.anchorMax = new Vector2(0f, 1f);
+                    sRt.pivot = new Vector2(0.5f, 0f);
+                    sRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -5f);
+                    if (padRt != null)
+                    {
+                        float pw = Mathf.Max(padRt.rect.width, 56f);
+                        padRt.anchorMin = new Vector2(0f, 1f);
+                        padRt.anchorMax = new Vector2(0f, 1f);
+                        padRt.pivot = new Vector2(0.5f, 0f);
+                        padRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -60f);
+                        padRt.sizeDelta = new Vector2(pw, 172f);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void AttachDrag(GameObject handleGo, RectTransform targetRt, Canvas rootCanvas, RectTransform canvasRt, string key, Action<Vector2> onMoved)
+        {
+            if (handleGo == null || targetRt == null || canvasRt == null) return;
+            if (handleGo.GetComponent<QqFreeDrag>() != null) return;
+            QqFreeDrag drag = handleGo.AddComponent<QqFreeDrag>();
+            drag.LayoutKey = key;
+            drag.TargetRt = targetRt;
+            drag.CanvasRt = canvasRt;
+            drag.RootCanvas = rootCanvas;
+            drag.OnMoved = onMoved;
+            drag.CaptureDefaultAndRestore();
+        }
+
         private static void MoveMusicPlayerToTop(MusicUI musicUi)
         {
             try
@@ -1541,7 +1808,8 @@ namespace QqMusicBridge
 
                 Canvas cv = musicUi.GetComponentInParent<Canvas>();
                 if (cv == null) return;
-                RectTransform canvasRt = cv.rootCanvas.GetComponent<RectTransform>();
+                Canvas rootCanvas = cv.rootCanvas;
+                RectTransform canvasRt = rootCanvas.GetComponent<RectTransform>();
                 RectTransform musicBarRt = musicUi.transform as RectTransform;
                 if (canvasRt == null || musicBarRt == null) return;
 
@@ -1554,62 +1822,164 @@ namespace QqMusicBridge
                     openBtnRt = openComp.transform as RectTransform;
                     if (openBtnRt != null && !openBtnRt.IsChildOf(musicBarRt))
                     {
-                        if (openBtnRt.parent != null && openBtnRt.parent.GetComponent<LayoutGroup>() != null)
-                        {
-                            LayoutElement le = openBtnRt.GetComponent<LayoutElement>();
-                            if (le == null) le = openBtnRt.gameObject.AddComponent<LayoutElement>();
-                            le.ignoreLayout = true;
-                        }
                         Vector3 barLocal = canvasRt.InverseTransformPoint(musicBarRt.position);
                         Vector3 btnLocal = canvasRt.InverseTransformPoint(openBtnRt.position);
                         openBtnRelY = btnLocal.y - barLocal.y;
                     }
                 }
 
-                // Adapt volume popup slider to expand downward instead of clipping off the top screen edge
-                FieldInfo volField = AccessTools.Field(typeof(MusicUI), "volumeUI");
-                MusicVolumeUI volUi = volField != null ? (MusicVolumeUI)volField.GetValue(musicUi) : null;
-                if (volUi != null)
-                {
-                    FieldInfo sliderField = AccessTools.Field(typeof(MusicVolumeUI), "slider");
-                    FieldInfo padField = AccessTools.Field(typeof(MusicVolumeUI), "sliderPadding");
-                    Slider volSlider = sliderField != null ? (Slider)sliderField.GetValue(volUi) : null;
-                    RectTransform padRt = padField != null ? (RectTransform)padField.GetValue(volUi) : null;
-                    if (volSlider != null)
-                    {
-                        RectTransform sRt = volSlider.transform as RectTransform;
-                        if (sRt != null)
-                        {
-                            sRt.anchorMin = new Vector2(0f, 1f);
-                            sRt.anchorMax = new Vector2(0f, 1f);
-                            sRt.pivot = new Vector2(0.5f, 1f);
-                            sRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -58f);
-                            if (padRt != null)
-                            {
-                                float pw = Mathf.Max(padRt.rect.width, 56f);
-                                padRt.anchorMin = new Vector2(0f, 1f);
-                                padRt.anchorMax = new Vector2(0f, 1f);
-                                padRt.pivot = new Vector2(0.5f, 1f);
-                                padRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, 4f);
-                                padRt.sizeDelta = new Vector2(pw, 172f);
-                            }
-                        }
-                    }
-                }
-
+                // Default placement at top (unless user already dragged MusicPlayerBar to a custom spot)
                 TopPlayerBarKeeper keeper = musicUi.gameObject.AddComponent<TopPlayerBarKeeper>();
                 keeper.CanvasRt = canvasRt;
                 keeper.MusicBarRt = musicBarRt;
                 keeper.OpenBtnRt = openBtnRt;
                 keeper.OpenBtnRelY = openBtnRelY;
                 keeper.TopMargin = 64f;
-                keeper.ApplyNow();
 
-                Plugin.Log.LogInfo("[QQ] moved music player bar to top: barApos=" + musicBarRt.anchoredPosition + " openBtnMoved=" + (openBtnRt != null));
+                Vector2 savedBarPos;
+                if (!LayoutStore.TryGet("MusicPlayerBar", out savedBarPos))
+                {
+                    keeper.ApplyNow();
+                    UpdateVolumeSliderDirection(musicUi, true);
+                }
+                else
+                {
+                    keeper.UserCustomPos = true;
+                }
+
+                // 1) Make MusicPlayerBar freely draggable (transparent grab area behind controls so sliders/buttons work normally)
+                if (musicUi.transform.Find("QQDragBg") == null)
+                {
+                    GameObject grabBg = new GameObject("QQDragBg", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+                    grabBg.transform.SetParent(musicUi.transform, false);
+                    grabBg.transform.SetAsFirstSibling();
+                    RectTransform gRt = grabBg.GetComponent<RectTransform>();
+                    gRt.anchorMin = Vector2.zero;
+                    gRt.anchorMax = Vector2.one;
+                    gRt.offsetMin = new Vector2(-12f, -8f);
+                    gRt.offsetMax = new Vector2(12f, 8f);
+                    Image img = grabBg.GetComponent<Image>();
+                    img.color = new Color(0f, 0f, 0f, 0f);
+                    img.raycastTarget = true;
+                }
+                AttachDrag(musicUi.gameObject, musicBarRt, rootCanvas, canvasRt, "MusicPlayerBar", delegate (Vector2 pos)
+                {
+                    keeper.UserCustomPos = LayoutStore.TryGet("MusicPlayerBar", out _);
+                    UpdateVolumeSliderDirection(musicUi, pos.y > 0f);
+                });
+
+                // 2) Make Music Playlist Window freely draggable via its top header bar
+                FieldInfo plObjField = AccessTools.Field(typeof(MusicUI), "_playlistParentObject");
+                GameObject plObj = plObjField != null ? (GameObject)plObjField.GetValue(musicUi) : null;
+                if (plObj != null)
+                {
+                    RectTransform plRt = plObj.GetComponent<RectTransform>();
+                    if (plRt != null && plObj.transform.Find("QQPlaylistDragHandle") == null)
+                    {
+                        GameObject dragHdr = new GameObject("QQPlaylistDragHandle", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+                        dragHdr.transform.SetParent(plObj.transform, false);
+                        dragHdr.transform.SetAsFirstSibling();
+                        RectTransform hRt = dragHdr.GetComponent<RectTransform>();
+                        hRt.anchorMin = new Vector2(0f, 1f);
+                        hRt.anchorMax = new Vector2(1f, 1f);
+                        hRt.pivot = new Vector2(0.5f, 1f);
+                        hRt.anchoredPosition = Vector2.zero;
+                        hRt.sizeDelta = new Vector2(0f, 56f);
+                        Image hImg = dragHdr.GetComponent<Image>();
+                        hImg.color = new Color(0f, 0f, 0f, 0f);
+                        hImg.raycastTarget = true;
+
+                        FieldInfo toPosField = AccessTools.Field(typeof(MusicUI), "_toPosY");
+                        FieldInfo fromPosField = AccessTools.Field(typeof(MusicUI), "_fromPosY");
+                        AttachDrag(dragHdr, plRt, rootCanvas, canvasRt, "MusicPlaylistPanel", delegate (Vector2 _)
+                        {
+                            float curY = plRt.anchoredPosition.y;
+                            if (toPosField != null) toPosField.SetValue(musicUi, curY);
+                            if (fromPosField != null) fromPosField.SetValue(musicUi, curY - 8f);
+                        });
+                    }
+                }
+
+                // 3) Make main HUD buttons freely draggable (all buttons in MostFrontArea + all _facilityOpenButton icons)
+                int draggedButtons = 0;
+                HashSet<Transform> handled = new HashSet<Transform>();
+                Dictionary<string, int> keyCounts = new Dictionary<string, int>();
+
+                Action<Transform> registerHudBtn = delegate (Transform tr)
+                {
+                    if (tr == null || handled.Contains(tr)) return;
+                    if (tr.IsChildOf(musicUi.transform)) return;
+                    if (tr.GetComponentInParent<ScrollRect>() != null) return;
+                    RectTransform rt = tr as RectTransform;
+                    if (rt == null) return;
+                    handled.Add(tr);
+
+                    string baseKey = "HUD_" + (tr.parent != null ? tr.parent.name + "_" : "") + tr.name;
+                    int idx;
+                    keyCounts.TryGetValue(baseKey, out idx);
+                    keyCounts[baseKey] = idx + 1;
+                    string key = idx == 0 ? baseKey : (baseKey + "_" + idx);
+
+                    AttachDrag(tr.gameObject, rt, rootCanvas, canvasRt, key, null);
+                    draggedButtons++;
+                };
+
+                // All buttons inside MostFrontArea (bottom & right HUD bars)
+                Transform mostFront = musicUi.transform.parent;
+                if (mostFront != null)
+                {
+                    Button[] frontBtns = mostFront.GetComponentsInChildren<Button>(true);
+                    foreach (Button b in frontBtns)
+                    {
+                        if (b == null) continue;
+                        // Prefer InteractableUI root if button is nested inside one
+                        InteractableUI iu = b.GetComponentInParent<InteractableUI>();
+                        Transform target = (iu != null && !iu.transform.IsChildOf(musicUi.transform)) ? iu.transform : b.transform;
+                        registerHudBtn(target);
+                    }
+                }
+
+                // Also scan all _facilityOpenButton fields across scene UI controllers
+                MonoBehaviour[] allMbs = UnityEngine.Object.FindObjectsOfType<MonoBehaviour>(true);
+                foreach (MonoBehaviour mb in allMbs)
+                {
+                    if (mb == null) continue;
+                    FieldInfo f = mb.GetType().GetField("_facilityOpenButton", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (f == null) continue;
+                    Component comp = f.GetValue(mb) as Component;
+                    if (comp != null) registerHudBtn(comp.transform);
+                }
+
+                Plugin.Log.LogInfo("[QQ] free-drag ready: playerBar + playlistPanel + " + draggedButtons + " HUD buttons (Ctrl+RightClick to reset)");
             }
             catch (Exception e)
             {
-                Plugin.Log.LogError("[QQ] move player to top failed: " + e);
+                Plugin.Log.LogError("[QQ] move/drag UI setup failed: " + e);
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(SettingUI), "Activate")]
+    internal static class PatchSettingUIActivate
+    {
+        private static void Postfix(SettingUI __instance)
+        {
+            try
+            {
+                if (__instance == null) return;
+                Canvas cv = __instance.gameObject.GetComponent<Canvas>();
+                if (cv == null) cv = __instance.gameObject.AddComponent<Canvas>();
+                cv.overrideSorting = true;
+                cv.sortingOrder = 25;
+                if (__instance.gameObject.GetComponent<GraphicRaycaster>() == null)
+                {
+                    __instance.gameObject.AddComponent<GraphicRaycaster>();
+                }
+                Plugin.Log.LogInfo("[QQ] SettingUI elevated to sortingOrder=25 (above MostFrontArea)");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError("[QQ] SettingUI elevate failed: " + e);
             }
         }
     }
