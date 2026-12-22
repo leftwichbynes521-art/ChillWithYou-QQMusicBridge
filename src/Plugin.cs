@@ -37,7 +37,7 @@ namespace QqMusicBridge
         public string FilePath;
     }
 
-    [BepInPlugin("qqmusic.bridge", "QQ Music Bridge", "1.1.0")]
+    [BepInPlugin("qqmusic.bridge", "QQ Music Bridge", "1.1.1")]
     public class Plugin : BaseUnityPlugin
     {
         internal const AudioTag DailyTag = (AudioTag)32;
@@ -96,7 +96,7 @@ namespace QqMusicBridge
             harmony.PatchAll(typeof(PatchMusicTagListUISetTitle));
             harmony.PatchAll(typeof(PatchMusicPlayListViewSetup));
             harmony.PatchAll(typeof(PatchSettingUIActivate));
-            Log.LogInfo("QQ Music Bridge 1.1.0 ready. port=" + Port + " login=" + QqApi.Ready);
+            Log.LogInfo("QQ Music Bridge 1.1.1 ready. port=" + Port + " login=" + QqApi.Ready);
         }
 
         private void FetchAll()
@@ -504,25 +504,39 @@ namespace QqMusicBridge
     {
         private static string _path;
         private static readonly Dictionary<string, Vector2> _positions = new Dictionary<string, Vector2>();
+        internal static bool Locked;
 
         internal static void Load(string path)
         {
             _path = path;
             _positions.Clear();
+            Locked = false;
             try
             {
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
                 JObject obj = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
+                if (obj["__locked"] != null && obj["__locked"].Type == JTokenType.Boolean)
+                {
+                    Locked = (bool)obj["__locked"];
+                }
                 foreach (JProperty prop in obj.Properties())
                 {
+                    if (prop.Name.StartsWith("__", StringComparison.Ordinal)) continue;
                     JToken v = prop.Value;
-                    if (v != null && v["x"] != null && v["y"] != null)
+                    if (v != null && v.Type == JTokenType.Object && v["x"] != null && v["y"] != null)
                     {
                         _positions[prop.Name] = new Vector2((float)v["x"], (float)v["y"]);
                     }
                 }
             }
             catch { }
+        }
+
+        internal static void SetLocked(bool locked)
+        {
+            Locked = locked;
+            Save();
+            Plugin.Log.LogInfo("[QQ] UI layout lock=" + Locked);
         }
 
         internal static bool TryGet(string key, out Vector2 pos)
@@ -543,12 +557,19 @@ namespace QqMusicBridge
             if (_positions.Remove(key)) Save();
         }
 
+        internal static void ClearAll()
+        {
+            _positions.Clear();
+            Save();
+        }
+
         private static void Save()
         {
             if (string.IsNullOrEmpty(_path)) return;
             try
             {
                 JObject obj = new JObject();
+                obj["__locked"] = Locked;
                 foreach (KeyValuePair<string, Vector2> kv in _positions)
                 {
                     JObject p = new JObject();
@@ -564,6 +585,8 @@ namespace QqMusicBridge
 
     internal class QqFreeDrag : MonoBehaviour, IPointerDownHandler, IBeginDragHandler, IDragHandler, IEndDragHandler, IPointerClickHandler
     {
+        internal static readonly List<QqFreeDrag> AllDrags = new List<QqFreeDrag>();
+
         internal string LayoutKey;
         internal RectTransform TargetRt;
         internal RectTransform CanvasRt;
@@ -573,22 +596,102 @@ namespace QqMusicBridge
         private bool _dragging;
         private Vector2 _startMouseLocal;
         private Vector3 _startTargetLocal;
-        private Vector3 _defaultLocal;
+        private Vector2 _defaultAnchoredPos;
         private bool _hasDefault;
+
+        private void OnDestroy()
+        {
+            AllDrags.Remove(this);
+        }
+
+        internal static int ResetAllPositions()
+        {
+            LayoutStore.ClearAll();
+            HashSet<RectTransform> rebuiltParents = new HashSet<RectTransform>();
+            int count = 0;
+
+            for (int i = AllDrags.Count - 1; i >= 0; i--)
+            {
+                QqFreeDrag d = AllDrags[i];
+                if (d == null || d.TargetRt == null || d.CanvasRt == null)
+                {
+                    AllDrags.RemoveAt(i);
+                    continue;
+                }
+                if (d.TargetRt.parent != null)
+                {
+                    LayoutGroup lg = d.TargetRt.parent.GetComponent<LayoutGroup>();
+                    RectTransform parentRt = d.TargetRt.parent as RectTransform;
+                    if (lg != null && parentRt != null)
+                    {
+                        lg.enabled = true;
+                        rebuiltParents.Add(parentRt);
+                    }
+                }
+            }
+
+            if (rebuiltParents.Count > 0)
+            {
+                Canvas.ForceUpdateCanvases();
+                foreach (RectTransform prt in rebuiltParents)
+                {
+                    if (prt != null) LayoutRebuilder.ForceRebuildLayoutImmediate(prt);
+                }
+            }
+
+            for (int i = 0; i < AllDrags.Count; i++)
+            {
+                QqFreeDrag d = AllDrags[i];
+                if (d == null || d.TargetRt == null || d.CanvasRt == null) continue;
+
+                LayoutGroup parentLg = d.TargetRt.parent != null ? d.TargetRt.parent.GetComponent<LayoutGroup>() : null;
+                if (parentLg != null && parentLg.enabled)
+                {
+                    // LayoutGroup already restored exact default position
+                    d._defaultAnchoredPos = d.TargetRt.anchoredPosition;
+                    d._hasDefault = true;
+                    Vector3 curLocal = d.CanvasRt.InverseTransformPoint(d.TargetRt.position);
+                    if (d.OnMoved != null) d.OnMoved(new Vector2(curLocal.x, curLocal.y));
+                    count++;
+                }
+                else if (d._hasDefault)
+                {
+                    d.TargetRt.anchoredPosition = d._defaultAnchoredPos;
+                    Vector3 curLocal = d.CanvasRt.InverseTransformPoint(d.TargetRt.position);
+                    if (d.OnMoved != null) d.OnMoved(new Vector2(curLocal.x, curLocal.y));
+                    count++;
+                }
+            }
+
+            Plugin.Log.LogInfo("[QQ] reset all UI positions: count=" + count);
+            return count;
+        }
 
         internal void CaptureDefaultAndRestore()
         {
             if (TargetRt == null || CanvasRt == null) return;
+            if (!AllDrags.Contains(this)) AllDrags.Add(this);
             if (!_hasDefault)
             {
-                _defaultLocal = CanvasRt.InverseTransformPoint(TargetRt.position);
+                if (TargetRt.parent != null)
+                {
+                    LayoutGroup lg = TargetRt.parent.GetComponent<LayoutGroup>();
+                    RectTransform parentRt = TargetRt.parent as RectTransform;
+                    if (lg != null && lg.enabled && parentRt != null)
+                    {
+                        Canvas.ForceUpdateCanvases();
+                        LayoutRebuilder.ForceRebuildLayoutImmediate(parentRt);
+                    }
+                }
+                _defaultAnchoredPos = TargetRt.anchoredPosition;
                 _hasDefault = true;
             }
             Vector2 saved;
             if (!string.IsNullOrEmpty(LayoutKey) && LayoutStore.TryGet(LayoutKey, out saved))
             {
                 DetachParentLayoutIfNeeded();
-                Vector3 clamped = ClampToCanvas(new Vector3(saved.x, saved.y, _defaultLocal.z));
+                float z = CanvasRt.InverseTransformPoint(TargetRt.position).z;
+                Vector3 clamped = ClampToCanvas(new Vector3(saved.x, saved.y, z));
                 TargetRt.position = CanvasRt.TransformPoint(clamped);
                 if (OnMoved != null) OnMoved(new Vector2(clamped.x, clamped.y));
             }
@@ -606,6 +709,12 @@ namespace QqMusicBridge
             LayoutGroup lg = TargetRt.parent.GetComponent<LayoutGroup>();
             if (lg != null && lg.enabled)
             {
+                RectTransform parentRt = TargetRt.parent as RectTransform;
+                if (parentRt != null)
+                {
+                    Canvas.ForceUpdateCanvases();
+                    LayoutRebuilder.ForceRebuildLayoutImmediate(parentRt);
+                }
                 int cnt = TargetRt.parent.childCount;
                 Vector3[] worldPositions = new Vector3[cnt];
                 for (int i = 0; i < cnt; i++)
@@ -637,8 +746,20 @@ namespace QqMusicBridge
 
         public void OnBeginDrag(PointerEventData eventData)
         {
+            if (LayoutStore.Locked) return;
             if (eventData.button != PointerEventData.InputButton.Left) return;
             if (TargetRt == null || CanvasRt == null) return;
+
+            GameObject pressed = eventData.pointerPressRaycast.gameObject;
+            if (pressed == null) pressed = eventData.pointerCurrentRaycast.gameObject;
+            if (pressed != null)
+            {
+                if (pressed.GetComponentInParent<Slider>() != null ||
+                    pressed.GetComponentInParent<Scrollbar>() != null)
+                {
+                    return;
+                }
+            }
 
             _dragging = true;
             eventData.eligibleForClick = false;
@@ -684,14 +805,16 @@ namespace QqMusicBridge
 
         public void OnPointerClick(PointerEventData eventData)
         {
+            if (LayoutStore.Locked) return;
             if (eventData.button == PointerEventData.InputButton.Right &&
                 (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)))
             {
                 if (_hasDefault && TargetRt != null && CanvasRt != null)
                 {
-                    TargetRt.position = CanvasRt.TransformPoint(_defaultLocal);
+                    TargetRt.anchoredPosition = _defaultAnchoredPos;
                     LayoutStore.Remove(LayoutKey);
-                    if (OnMoved != null) OnMoved(new Vector2(_defaultLocal.x, _defaultLocal.y));
+                    Vector3 curLocal = CanvasRt.InverseTransformPoint(TargetRt.position);
+                    if (OnMoved != null) OnMoved(new Vector2(curLocal.x, curLocal.y));
                     Plugin.Log.LogInfo("[QQ] reset UI position: " + LayoutKey);
                 }
             }
@@ -1736,6 +1859,26 @@ namespace QqMusicBridge
             }
         }
 
+        private class VolumeSliderOrigState : MonoBehaviour
+        {
+            internal bool Captured;
+            internal Vector2 SliderAnchorMin;
+            internal Vector2 SliderAnchorMax;
+            internal Vector2 SliderPivot;
+            internal Vector2 SliderAnchoredPos;
+            internal Vector3 SliderLocalPos;
+            internal float SliderOrigHeight;
+
+            internal bool HasPad;
+            internal Vector2 PadAnchorMin;
+            internal Vector2 PadAnchorMax;
+            internal Vector2 PadPivot;
+            internal Vector2 PadAnchoredPos;
+            internal Vector2 PadSizeDelta;
+            internal Vector3 PadLocalPos;
+            internal float PadOrigWidth;
+        }
+
         private static void UpdateVolumeSliderDirection(MusicUI musicUi, bool openDownward)
         {
             try
@@ -1745,46 +1888,116 @@ namespace QqMusicBridge
                 if (volUi == null) return;
                 FieldInfo sliderField = AccessTools.Field(typeof(MusicVolumeUI), "slider");
                 FieldInfo padField = AccessTools.Field(typeof(MusicVolumeUI), "sliderPadding");
+                FieldInfo iconField = AccessTools.Field(typeof(MusicVolumeUI), "volumeIconImage");
+                FieldInfo heightField = AccessTools.Field(typeof(MusicVolumeUI), "sliderHeight");
                 Slider volSlider = sliderField != null ? (Slider)sliderField.GetValue(volUi) : null;
                 RectTransform padRt = padField != null ? (RectTransform)padField.GetValue(volUi) : null;
+                Image iconImg = iconField != null ? (Image)iconField.GetValue(volUi) : null;
                 if (volSlider == null) return;
                 RectTransform sRt = volSlider.transform as RectTransform;
                 if (sRt == null) return;
 
-                if (openDownward)
+                VolumeSliderOrigState st = volUi.GetComponent<VolumeSliderOrigState>();
+                if (st == null) st = volUi.gameObject.AddComponent<VolumeSliderOrigState>();
+                if (!st.Captured)
                 {
-                    sRt.anchorMin = new Vector2(0f, 1f);
-                    sRt.anchorMax = new Vector2(0f, 1f);
-                    sRt.pivot = new Vector2(0.5f, 1f);
-                    sRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -58f);
+                    st.SliderAnchorMin = sRt.anchorMin;
+                    st.SliderAnchorMax = sRt.anchorMax;
+                    st.SliderPivot = sRt.pivot;
+                    st.SliderAnchoredPos = sRt.anchoredPosition;
+                    st.SliderLocalPos = sRt.localPosition;
+                    float h = heightField != null ? (float)heightField.GetValue(volUi) : 0f;
+                    st.SliderOrigHeight = h > 10f ? h : Mathf.Max(sRt.sizeDelta.y, sRt.rect.height, 100f);
+
                     if (padRt != null)
                     {
-                        float pw = Mathf.Max(padRt.rect.width, 56f);
-                        padRt.anchorMin = new Vector2(0f, 1f);
-                        padRt.anchorMax = new Vector2(0f, 1f);
-                        padRt.pivot = new Vector2(0.5f, 1f);
-                        padRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, 4f);
-                        padRt.sizeDelta = new Vector2(pw, 172f);
+                        st.HasPad = true;
+                        st.PadAnchorMin = padRt.anchorMin;
+                        st.PadAnchorMax = padRt.anchorMax;
+                        st.PadPivot = padRt.pivot;
+                        st.PadAnchoredPos = padRt.anchoredPosition;
+                        st.PadSizeDelta = padRt.sizeDelta;
+                        st.PadLocalPos = padRt.localPosition;
+                        st.PadOrigWidth = Mathf.Max(padRt.rect.width, 56f);
                     }
+                    st.Captured = true;
+                    Plugin.Log.LogInfo("[QQ] volumeSlider orig: sAnchor=" + st.SliderAnchorMin + "/" + st.SliderAnchorMax
+                        + " sPivot=" + st.SliderPivot + " sPos=" + st.SliderAnchoredPos + " sH=" + st.SliderOrigHeight
+                        + (st.HasPad ? (" padAnchor=" + st.PadAnchorMin + "/" + st.PadAnchorMax + " padPos=" + st.PadAnchoredPos + " padSize=" + st.PadSizeDelta) : " noPad"));
+                }
+
+                if (!openDownward)
+                {
+                    // Restore exact vanilla prefab layout for bottom placement
+                    sRt.anchorMin = st.SliderAnchorMin;
+                    sRt.anchorMax = st.SliderAnchorMax;
+                    sRt.pivot = st.SliderPivot;
+                    sRt.anchoredPosition = st.SliderAnchoredPos;
+                    if (st.HasPad && padRt != null)
+                    {
+                        padRt.anchorMin = st.PadAnchorMin;
+                        padRt.anchorMax = st.PadAnchorMax;
+                        padRt.pivot = st.PadPivot;
+                        padRt.anchoredPosition = st.PadAnchoredPos;
+                        padRt.sizeDelta = st.PadSizeDelta;
+                    }
+                    return;
+                }
+
+                // Flip downward cleanly relative to the volume icon so sliderPadding covers both icon & expanded slider
+                RectTransform iconRt = iconImg != null ? iconImg.rectTransform : (volUi.transform as RectTransform);
+                float sliderH = heightField != null ? (float)heightField.GetValue(volUi) : 0f;
+                if (sliderH < 10f) sliderH = st.SliderOrigHeight;
+
+                sRt.anchorMin = st.SliderAnchorMin;
+                sRt.anchorMax = st.SliderAnchorMax;
+                sRt.pivot = new Vector2(st.SliderPivot.x, 1f);
+                if (iconRt != null && sRt.parent != null)
+                {
+                    Bounds iconInSliderParent = RectTransformUtility.CalculateRelativeRectTransformBounds(sRt.parent, iconRt);
+                    sRt.localPosition = new Vector3(st.SliderLocalPos.x, iconInSliderParent.min.y - 6f, st.SliderLocalPos.z);
                 }
                 else
                 {
-                    sRt.anchorMin = new Vector2(0f, 1f);
-                    sRt.anchorMax = new Vector2(0f, 1f);
-                    sRt.pivot = new Vector2(0.5f, 0f);
-                    sRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -5f);
-                    if (padRt != null)
+                    sRt.localPosition = new Vector3(st.SliderLocalPos.x, st.SliderLocalPos.y - 54f, st.SliderLocalPos.z);
+                }
+
+                if (st.HasPad && padRt != null && padRt.parent != null)
+                {
+                    if (padRt.parent == sRt)
                     {
-                        float pw = Mathf.Max(padRt.rect.width, 56f);
-                        padRt.anchorMin = new Vector2(0f, 1f);
-                        padRt.anchorMax = new Vector2(0f, 1f);
-                        padRt.pivot = new Vector2(0.5f, 0f);
-                        padRt.anchoredPosition = new Vector2(sRt.anchoredPosition.x, -60f);
-                        padRt.sizeDelta = new Vector2(pw, 172f);
+                        // sliderPadding stretches with slider; shift upward so it covers the speaker icon above the downward slider
+                        padRt.anchorMin = st.PadAnchorMin;
+                        padRt.anchorMax = st.PadAnchorMax;
+                        padRt.pivot = st.PadPivot;
+                        padRt.anchoredPosition = new Vector2(st.PadAnchoredPos.x, Mathf.Abs(st.PadAnchoredPos.y) + 22f);
+                        padRt.sizeDelta = new Vector2(Mathf.Max(st.PadSizeDelta.x, 100f), Mathf.Max(st.PadSizeDelta.y, 110f));
+                    }
+                    else
+                    {
+                        Bounds iconInPadParent = iconRt != null
+                            ? RectTransformUtility.CalculateRelativeRectTransformBounds(padRt.parent, iconRt)
+                            : new Bounds(st.PadLocalPos, new Vector3(40f, 40f, 0f));
+
+                        float padTop = iconInPadParent.max.y + 14f;
+                        float padBottom = iconInPadParent.min.y - 6f - sliderH - 22f;
+                        float padW = Mathf.Max(st.PadOrigWidth, iconInPadParent.size.x + 28f, 64f);
+                        float padH = Mathf.Max(padTop - padBottom, sliderH + 64f);
+                        float padCenterX = iconInPadParent.center.x;
+                        float padCenterY = (padTop + padBottom) * 0.5f;
+
+                        padRt.anchorMin = new Vector2(0.5f, 0.5f);
+                        padRt.anchorMax = new Vector2(0.5f, 0.5f);
+                        padRt.pivot = new Vector2(0.5f, 0.5f);
+                        padRt.sizeDelta = new Vector2(padW, padH);
+                        padRt.localPosition = new Vector3(padCenterX, padCenterY, st.PadLocalPos.z);
                     }
                 }
             }
-            catch { }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("[QQ] UpdateVolumeSliderDirection failed: " + e.Message);
+            }
         }
 
         private static void AttachDrag(GameObject handleGo, RectTransform targetRt, Canvas rootCanvas, RectTransform canvasRt, string key, Action<Vector2> onMoved)
@@ -1828,24 +2041,14 @@ namespace QqMusicBridge
                     }
                 }
 
-                // Default placement at top (unless user already dragged MusicPlayerBar to a custom spot)
+                // Keep game's default bottom placement on first launch; only move when user drags
                 TopPlayerBarKeeper keeper = musicUi.gameObject.AddComponent<TopPlayerBarKeeper>();
                 keeper.CanvasRt = canvasRt;
                 keeper.MusicBarRt = musicBarRt;
                 keeper.OpenBtnRt = openBtnRt;
                 keeper.OpenBtnRelY = openBtnRelY;
                 keeper.TopMargin = 64f;
-
-                Vector2 savedBarPos;
-                if (!LayoutStore.TryGet("MusicPlayerBar", out savedBarPos))
-                {
-                    keeper.ApplyNow();
-                    UpdateVolumeSliderDirection(musicUi, true);
-                }
-                else
-                {
-                    keeper.UserCustomPos = true;
-                }
+                keeper.UserCustomPos = true;
 
                 // 1) Make MusicPlayerBar freely draggable (transparent grab area behind controls so sliders/buttons work normally)
                 if (musicUi.transform.Find("QQDragBg") == null)
@@ -1864,7 +2067,6 @@ namespace QqMusicBridge
                 }
                 AttachDrag(musicUi.gameObject, musicBarRt, rootCanvas, canvasRt, "MusicPlayerBar", delegate (Vector2 pos)
                 {
-                    keeper.UserCustomPos = LayoutStore.TryGet("MusicPlayerBar", out _);
                     UpdateVolumeSliderDirection(musicUi, pos.y > 0f);
                 });
 
@@ -1959,6 +2161,27 @@ namespace QqMusicBridge
         }
     }
 
+    internal class QqResetLayoutButtonFeedback : MonoBehaviour
+    {
+        internal TMP_Text Label;
+        private float _restoreAt = -1f;
+
+        internal void FlashReset()
+        {
+            if (Label != null) Label.text = "已重置";
+            _restoreAt = Time.unscaledTime + 1.5f;
+        }
+
+        private void Update()
+        {
+            if (_restoreAt > 0f && Time.unscaledTime >= _restoreAt)
+            {
+                _restoreAt = -1f;
+                if (Label != null) Label.text = "重置按钮位置";
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(SettingUI), "Activate")]
     internal static class PatchSettingUIActivate
     {
@@ -1975,11 +2198,147 @@ namespace QqMusicBridge
                 {
                     __instance.gameObject.AddComponent<GraphicRaycaster>();
                 }
+                EnsureResetLayoutButton(__instance);
                 Plugin.Log.LogInfo("[QQ] SettingUI elevated to sortingOrder=25 (above MostFrontArea)");
             }
             catch (Exception e)
             {
                 Plugin.Log.LogError("[QQ] SettingUI elevate failed: " + e);
+            }
+        }
+
+        private static GameObject CloneGeneralActionButton(SettingInitButton origInit, Transform parent, string goName, float sideDir, out TMP_Text label)
+        {
+            label = null;
+            GameObject cloneGo = UnityEngine.Object.Instantiate(origInit.gameObject, parent, false);
+            cloneGo.name = goName;
+
+            MonoBehaviour[] comps = cloneGo.GetComponentsInChildren<MonoBehaviour>(true);
+            foreach (MonoBehaviour mb in comps)
+            {
+                if (mb == null) continue;
+                string tn = mb.GetType().Name;
+                if (tn.IndexOf("Localiz", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    tn.IndexOf("Language", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    UnityEngine.Object.DestroyImmediate(mb);
+                }
+            }
+
+            SettingInitButton cloneInit = cloneGo.GetComponent<SettingInitButton>();
+            if (cloneInit != null)
+            {
+                cloneInit.Setup();
+                cloneInit.Activate();
+            }
+
+            RectTransform origRt = origInit.transform as RectTransform;
+            RectTransform cloneRt = cloneGo.transform as RectTransform;
+            if (origRt != null && cloneRt != null && parent.GetComponent<LayoutGroup>() == null)
+            {
+                float origW = Mathf.Max(origRt.rect.width, origRt.sizeDelta.x, 120f);
+                float cloneW = origW;
+                cloneRt.sizeDelta = new Vector2(cloneW, origRt.sizeDelta.y);
+                float gap = 18f;
+                float shift = (origW * 0.5f) + (cloneW * 0.5f) + gap;
+                cloneRt.anchoredPosition = new Vector2(origRt.anchoredPosition.x + sideDir * shift, origRt.anchoredPosition.y);
+            }
+
+            label = cloneGo.GetComponentInChildren<TMP_Text>(true);
+            if (label != null)
+            {
+                label.enableWordWrapping = false;
+            }
+            return cloneGo;
+        }
+
+        private static void UpdateLockLabel(TMP_Text lockLabel)
+        {
+            if (lockLabel == null) return;
+            lockLabel.text = LayoutStore.Locked ? "锁定位置：开" : "锁定位置：关";
+            lockLabel.color = LayoutStore.Locked ? new Color32(255, 224, 130, 255) : new Color32(255, 255, 255, 255);
+        }
+
+        private static void EnsureResetLayoutButton(SettingUI ui)
+        {
+            try
+            {
+                FieldInfo initBtnField = AccessTools.Field(typeof(SettingUI), "_generalInitButton");
+                SettingInitButton origInit = initBtnField != null ? initBtnField.GetValue(ui) as SettingInitButton : null;
+                if (origInit == null || origInit.transform.parent == null) return;
+
+                Transform parent = origInit.transform.parent;
+                FieldInfo seField = AccessTools.Field(typeof(SettingUI), "_systemSeService");
+                object seObj = seField != null ? seField.GetValue(ui) : null;
+                MethodInfo playCancel = seObj != null ? AccessTools.Method(seObj.GetType(), "PlayCancel") : null;
+
+                if (parent.Find("QQResetLayoutButton") == null)
+                {
+                    TMP_Text resetLabel;
+                    GameObject resetGo = CloneGeneralActionButton(origInit, parent, "QQResetLayoutButton", -1f, out resetLabel);
+                    if (resetLabel != null) resetLabel.text = "重置按钮位置";
+
+                    QqResetLayoutButtonFeedback fb = resetGo.AddComponent<QqResetLayoutButtonFeedback>();
+                    fb.Label = resetLabel;
+
+                    Button btn = resetGo.GetComponentInChildren<Button>(true);
+                    if (btn != null)
+                    {
+                        btn.onClick.RemoveAllListeners();
+                        btn.interactable = true;
+                        btn.onClick.AddListener(delegate
+                        {
+                            try
+                            {
+                                QqFreeDrag.ResetAllPositions();
+                                fb.FlashReset();
+                                if (seObj != null && playCancel != null) playCancel.Invoke(seObj, null);
+                            }
+                            catch (Exception ex)
+                            {
+                                Plugin.Log.LogError("[QQ] reset layout button click failed: " + ex);
+                            }
+                        });
+                    }
+                }
+
+                Transform existingLock = parent.Find("QQLockLayoutButton");
+                if (existingLock == null)
+                {
+                    TMP_Text lockLabel;
+                    GameObject lockGo = CloneGeneralActionButton(origInit, parent, "QQLockLayoutButton", 1f, out lockLabel);
+                    UpdateLockLabel(lockLabel);
+
+                    Button lockBtn = lockGo.GetComponentInChildren<Button>(true);
+                    if (lockBtn != null)
+                    {
+                        lockBtn.onClick.RemoveAllListeners();
+                        lockBtn.interactable = true;
+                        lockBtn.onClick.AddListener(delegate
+                        {
+                            try
+                            {
+                                LayoutStore.SetLocked(!LayoutStore.Locked);
+                                UpdateLockLabel(lockLabel);
+                                if (seObj != null && playCancel != null) playCancel.Invoke(seObj, null);
+                            }
+                            catch (Exception ex)
+                            {
+                                Plugin.Log.LogError("[QQ] lock layout button click failed: " + ex);
+                            }
+                        });
+                    }
+                    Plugin.Log.LogInfo("[QQ] added '重置按钮位置' & '锁定位置' buttons in SettingUI General tab");
+                }
+                else
+                {
+                    TMP_Text lockLabel = existingLock.GetComponentInChildren<TMP_Text>(true);
+                    UpdateLockLabel(lockLabel);
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError("[QQ] EnsureResetLayoutButton failed: " + e);
             }
         }
     }
